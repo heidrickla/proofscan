@@ -383,7 +383,7 @@ fn rows(cases_path: &Path) -> Result<Vec<Row>> {
     for c in &cases.case {
         let root = PathBuf::from(c.clone.as_ref().unwrap_or(&c.repo));
         let cfg_path = c.config.as_ref().map(|p| dir.join(p));
-        let cfg = Config::load(&root, cfg_path.as_deref())?;
+        let cfg = Config::load_at(&root, &c.rev, cfg_path.as_deref())?;
         let src = Source::Rev(root.clone(), c.rev.clone());
         let overlay: Vec<(String, String)> = match &c.inject {
             Some((file, snippet)) => vec![(

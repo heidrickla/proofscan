@@ -336,6 +336,23 @@ pub struct Facts {
     pub unparsed: Vec<(String, String)>,
     #[serde(default)]
     pub result_flows: Vec<ResultFlow>,
+    /// Cargo manifests: one per `Cargo.toml` with a `[package]` or `[workspace]` table.
+    #[serde(default)]
+    pub packages: Vec<Package>,
+}
+
+/// A Cargo package, read from its manifest: what its code can name besides its own items.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Package {
+    /// The manifest's file.
+    pub file: Id,
+    /// Empty for a workspace root without a package of its own.
+    pub name: String,
+    /// Normal, dev and build dependencies, every target: (package name, path relative to the
+    /// manifest's directory when given). A `workspace = true` entry has no path here.
+    pub deps: Vec<(String, Option<String>)>,
+    /// A workspace root's `[workspace.dependencies]`, in the same form.
+    pub workspace_deps: Vec<(String, Option<String>)>,
 }
 
 impl Facts {
@@ -425,6 +442,7 @@ impl Facts {
         o.loops.iter_mut().for_each(|x| x.site += ds);
         o.result_flows.iter_mut().for_each(|x| x.site += ds);
         o.imports.iter_mut().for_each(|x| x.0 += df);
+        o.packages.iter_mut().for_each(|x| x.file += df);
         self.files.extend(o.files);
         self.funcs.extend(o.funcs);
         self.sites.extend(o.sites);
@@ -445,6 +463,7 @@ impl Facts {
         self.loops.extend(o.loops);
         self.result_flows.extend(o.result_flows);
         self.imports.extend(o.imports);
+        self.packages.extend(o.packages);
         self.unparsed.extend(o.unparsed);
     }
 }

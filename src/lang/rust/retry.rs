@@ -21,15 +21,66 @@ const TAIL: &str =
 type Assumptions = BTreeSet<&'static str>;
 
 pub(super) fn retries_operation(loop_node: Node, src: &str) -> bool {
-    let Some(body) = loop_node.child_by_field_name("body") else {
+    !repeated_failures(loop_node, src).is_empty()
+}
+
+/// The counter bound over every retry of the loop, when one counter check covers any.
+pub(super) fn counted(loop_node: Node, src: &str) -> Option<RetryBound> {
+    let body = loop_node.child_by_field_name("body")?;
+    let top = statements(body);
+    let retries: Vec<_> = repeated_failures(loop_node, src)
+        .into_iter()
+        .filter_map(|failure| failure.path(loop_node, body, &top, src))
+        .collect();
+    (!retries.is_empty())
+        .then(|| crate::lang::retry::counted_retries(loop_node, &retries, src))
+        .flatten()
+}
+
+/// A plain `while` retries on the same input when a retry's cycle never mentions what the
+/// condition reads; a cycle that does may be the progress the condition waits for.
+pub(super) fn retry_ignores_condition(loop_node: Node, src: &str) -> bool {
+    let Some((condition, body)) = loop_node
+        .child_by_field_name("condition")
+        .filter(|c| loop_node.kind() == "while_expression" && c.kind() != "let_condition")
+        .zip(loop_node.child_by_field_name("body"))
+    else {
         return false;
+    };
+    let mut read = BTreeSet::new();
+    walk(condition, &mut |n| {
+        if let Some(name) =
+            ident(n, src).or_else(|| (n.kind() == "field_identifier").then(|| text(n, src)))
+        {
+            read.insert(name);
+        }
+    });
+    let top = statements(body);
+    let mentions = |n: Node| read.iter().any(|name| references_name(n, name, src));
+    repeated_failures(loop_node, src)
+        .into_iter()
+        .any(|failure| {
+            failure
+                .path(loop_node, body, &top, src)
+                .is_some_and(|retry| {
+                    !top[..retry.top].iter().any(|&n| mentions(n))
+                        && !mentions(failure.operation)
+                        && !retry.statements.iter().any(|&n| mentions(n))
+                })
+        })
+}
+
+/// The failures whose operation runs again, on the same input, on the next pass.
+fn repeated_failures<'t>(loop_node: Node<'t>, src: &str) -> Vec<Failure<'t>> {
+    let Some(body) = loop_node.child_by_field_name("body") else {
+        return Vec::new();
     };
     let index = if loop_node.kind() == "for_expression" {
         let Some(pattern) = loop_node.child_by_field_name("pattern") else {
-            return false;
+            return Vec::new();
         };
         if !matches!(pattern.kind(), "identifier" | "_") {
-            return false;
+            return Vec::new();
         }
         Some(text(pattern, src))
     } else {
@@ -57,7 +108,123 @@ pub(super) fn retries_operation(loop_node: Node, src: &str) -> bool {
             && !from_consumed_line(loop_node, body, operation, site, src)
             && !in_fresh_event_dispatch(body, site, src)
     };
-    has_retrying_error(loop_node, body, src, may_repeat)
+    failures(loop_node, body, src)
+        .into_iter()
+        .filter(|f| may_repeat(f.operation, f.site) && !after_fresh_input(f, loop_node, body, src))
+        .collect()
+}
+
+/// The pass took a fresh value from an input source before this one failed: an accepted
+/// connection, a polled frame or a received item. Going round drops that value and the next
+/// pass takes another, so the failure sheds or skips input rather than retrying it.
+fn after_fresh_input(failure: &Failure, loop_node: Node, body: Node, src: &str) -> bool {
+    let ahead: Vec<_> = statements(body)
+        .into_iter()
+        .take_while(|n| n.end_byte() <= failure.site.start_byte())
+        .collect();
+    let from_source = |value: Node| takes_input(value, &ahead, src);
+    // Inside the arm that handles a source's success.
+    let in_success_arm = std::iter::successors(failure.site.parent(), |n| n.parent())
+        .take_while(|&n| n != body)
+        .any(|n| {
+            n.kind() == "match_arm"
+                && n.child_by_field_name("pattern")
+                    .and_then(|p| p.named_child(0))
+                    .is_some_and(|p| source_success(p, src))
+                && n.parent()
+                    .and_then(|arms| arms.parent())
+                    .and_then(|m| m.child_by_field_name("value"))
+                    .is_some_and(from_source)
+        });
+    // After a statement that binds a source's success, or leaves the pass without one.
+    in_success_arm
+        || ahead.iter().any(|&n| {
+            acquires(n, loop_node, src) && n.child_by_field_name("value").is_some_and(from_source)
+        })
+}
+
+/// The value comes from an operation that takes the next input from a source: accepting a
+/// connection, receiving or reading a message, polling a stream or taking its next item. A
+/// local binding is followed to its initializer among the statements before the failure.
+fn takes_input(value: Node, ahead: &[Node], src: &str) -> bool {
+    if let Some(name) = ident(value, src) {
+        return ahead
+            .iter()
+            .rev()
+            .find_map(|&n| {
+                (n.kind() == "let_declaration"
+                    && n.child_by_field_name("pattern").and_then(|p| ident(p, src)) == Some(name))
+                .then(|| n.child_by_field_name("value"))
+            })
+            .flatten()
+            .is_some_and(|init| takes_input(init, &[], src));
+    }
+    let mut found = false;
+    walk(value, &mut |n| {
+        let Some(callee) = call(n).map(|(callee, _)| callee) else {
+            return;
+        };
+        let name = match callee.kind() {
+            "field_expression" => callee.child_by_field_name("field").map(|f| text(f, src)),
+            _ => text(callee, src).rsplit("::").next(),
+        };
+        found |= name.is_some_and(|name| {
+            ["accept", "recv", "receive", "read", "poll"]
+                .iter()
+                .any(|verb| name.starts_with(verb))
+                || name == "next"
+                || name.starts_with("next_")
+        });
+    });
+    found
+}
+
+/// `let v = op() else { .. }`, or `let v = match op() { Ok(v) => v, .. }` whose other arms do
+/// not reach the next statement.
+fn acquires(stmt: Node, loop_node: Node, src: &str) -> bool {
+    if stmt.kind() != "let_declaration" {
+        return false;
+    }
+    let Some(pattern) = stmt.child_by_field_name("pattern") else {
+        return false;
+    };
+    if stmt.child_by_field_name("alternative").is_some() {
+        return source_success(pattern, src);
+    }
+    let Some(arms) = stmt
+        .child_by_field_name("value")
+        .filter(|v| v.kind() == "match_expression")
+        .and_then(|v| v.child_by_field_name("body"))
+    else {
+        return false;
+    };
+    fn pattern_of(arm: Node<'_>) -> Option<Node<'_>> {
+        arm.child_by_field_name("pattern")?.named_child(0)
+    }
+    let arms = nodes(arms);
+    arms.iter()
+        .any(|&arm| pattern_of(arm).is_some_and(|p| source_success(p, src)))
+        && arms.iter().all(|&arm| {
+            pattern_of(arm).is_some_and(|p| source_success(p, src))
+                || arm.child_by_field_name("value").is_some_and(|v| {
+                    always_leaves(v, loop_node, src)
+                        || statements(v)
+                            .last()
+                            .is_some_and(|n| n.kind() == "continue_expression")
+                })
+        })
+}
+
+/// The value a source delivered: `Ok(..)` or `Some(..)`. A failure under `Some(Err(..))` leaves
+/// the loop reported anyway, since that arm is itself a retry of the source.
+fn source_success(pattern: Node, src: &str) -> bool {
+    pattern.kind() == "tuple_struct_pattern"
+        && matches!(
+            pattern
+                .child_by_field_name("type")
+                .and_then(|tag| text(tag, src).rsplit("::").next()),
+            Some("Ok" | "Some")
+        )
 }
 
 fn drains_queue(loop_node: Node, body: Node, src: &str) -> bool {
@@ -256,32 +423,117 @@ fn has_retrying_error<'t>(
     src: &str,
     may_repeat: impl Fn(Node<'t>, Node<'t>) -> bool,
 ) -> bool {
-    let error_can_retry =
-        |pattern: Node, arm: Node| error_pattern(pattern, src) && can_continue(arm, loop_node, src);
-    any_local(body, &|n| match n.kind() {
-        "match_expression" => {
-            n.child_by_field_name("body").is_some_and(|arms| {
-                nodes(arms).into_iter().any(|arm| {
-                    arm.child_by_field_name("pattern")
-                        .zip(arm.child_by_field_name("value"))
-                        .is_some_and(|(pat, value)| error_can_retry(pat, value))
-                })
-            }) && n
-                .child_by_field_name("value")
-                .is_some_and(|v| may_repeat(v, n))
+    failures(loop_node, body, src)
+        .into_iter()
+        .any(|f| may_repeat(f.operation, f.site))
+}
+
+/// A fallible operation in the loop body and an error handler that can reach the back edge.
+struct Failure<'t> {
+    operation: Node<'t>,
+    /// The `match`, `if let` or `let ... else` that tests the result.
+    site: Node<'t>,
+    handler: Node<'t>,
+}
+
+impl<'t> Failure<'t> {
+    /// The cycle the handler takes back to the loop head.
+    fn path(
+        &self,
+        loop_node: Node<'t>,
+        body: Node<'t>,
+        top: &[Node<'t>],
+        src: &str,
+    ) -> Option<crate::lang::retry::RetryPath<'t>> {
+        let inside = |n: Node| {
+            n.start_byte() <= self.site.start_byte() && self.site.end_byte() <= n.end_byte()
+        };
+        let index = top.iter().position(|&n| inside(n))?;
+        let mut path = statements(self.handler);
+        let ends_in_continue = path.last().is_some_and(|&n| {
+            n.kind() == "continue_expression" && !leaves_enclosing_loop(n, loop_node, src)
+        });
+        if !ends_in_continue && !always_leaves(self.handler, loop_node, src) {
+            // The handler falls through to the statements after the failing one.
+            let mut node = self.site;
+            while node != body {
+                let parent = node.parent()?;
+                if parent.kind() == "block" {
+                    path.extend(
+                        statements(parent)
+                            .into_iter()
+                            .filter(|n| n.start_byte() >= node.end_byte()),
+                    );
+                }
+                node = parent;
+            }
         }
-        "if_expression" => n.child_by_field_name("condition").is_some_and(|cond| {
-            cond.kind() == "let_condition"
-                && cond
+        Some(crate::lang::retry::RetryPath {
+            site: self.site,
+            top: index,
+            operation_end: self.operation.end_byte(),
+            statements: path,
+        })
+    }
+}
+
+fn failures<'t>(loop_node: Node<'t>, body: Node<'t>, src: &str) -> Vec<Failure<'t>> {
+    let found = std::cell::RefCell::new(Vec::new());
+    let add = |operation: Option<Node<'t>>, site, handler: Node<'t>| {
+        if let Some(operation) = operation
+            && can_continue(handler, loop_node, src)
+        {
+            found.borrow_mut().push(Failure {
+                operation,
+                site,
+                handler,
+            });
+        }
+    };
+    any_local(body, &|n| {
+        match n.kind() {
+            "match_expression" => {
+                for arm in n.child_by_field_name("body").map(nodes).unwrap_or_default() {
+                    if let Some((pattern, handler)) = arm
+                        .child_by_field_name("pattern")
+                        .zip(arm.child_by_field_name("value"))
+                        && error_pattern(pattern, src)
+                    {
+                        add(n.child_by_field_name("value"), n, handler);
+                    }
+                }
+            }
+            "if_expression" => {
+                if let Some(cond) = n
+                    .child_by_field_name("condition")
+                    .filter(|c| c.kind() == "let_condition")
+                    && let Some((pattern, handler)) = cond
+                        .child_by_field_name("pattern")
+                        .zip(n.child_by_field_name("consequence"))
+                    && error_pattern(pattern, src)
+                {
+                    add(cond.child_by_field_name("value"), n, handler);
+                }
+            }
+            // `let Ok(v) = op() else { .. }` runs its else block on the error.
+            "let_declaration" => {
+                if let Some((pattern, handler)) = n
                     .child_by_field_name("pattern")
-                    .zip(n.child_by_field_name("consequence"))
-                    .is_some_and(|(pat, arm)| error_can_retry(pat, arm))
-                && cond
-                    .child_by_field_name("value")
-                    .is_some_and(|v| may_repeat(v, n))
-        }),
-        _ => false,
-    })
+                    .zip(n.child_by_field_name("alternative"))
+                    && pattern.kind() == "tuple_struct_pattern"
+                    && pattern
+                        .child_by_field_name("type")
+                        .and_then(|tag| text(tag, src).rsplit("::").next())
+                        == Some("Ok")
+                {
+                    add(n.child_by_field_name("value"), n, handler);
+                }
+            }
+            _ => {}
+        }
+        false
+    });
+    found.into_inner()
 }
 
 fn error_pattern(pattern: Node, src: &str) -> bool {
@@ -900,6 +1152,16 @@ fn statement(n: Node<'_>) -> Node<'_> {
 
 fn ident<'s>(n: Node, src: &'s str) -> Option<&'s str> {
     (n.kind() == "identifier").then(|| text(n, src).trim_start_matches("r#"))
+}
+
+/// A variable or field of that name anywhere under `n`.
+fn references_name(n: Node, name: &str, src: &str) -> bool {
+    let mut found = false;
+    walk(n, &mut |child| {
+        found |=
+            matches!(child.kind(), "identifier" | "field_identifier") && text(child, src) == name;
+    });
+    found
 }
 
 fn references(n: Node, name: &str, src: &str) -> bool {

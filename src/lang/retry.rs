@@ -173,6 +173,57 @@ pub(super) fn guarded_rust_deadline(
     (!checks.is_empty()).then(|| RetryBound::Deadline(checks.join(", ")))
 }
 
+/// One retry: the cycle from the loop head through a failed operation and its handler back to
+/// the head. The cycle runs the loop's statements before `top`, the operation, then
+/// `statements`: the handler's own and, when it falls through, the ones after the failure.
+pub(super) struct RetryPath<'tree> {
+    pub site: Node<'tree>,
+    pub top: usize,
+    pub operation_end: usize,
+    pub statements: Vec<Node<'tree>>,
+}
+
+/// A counter bound must hold on every retry of the loop. Resets off those cycles (on success)
+/// leave it a bound on consecutive failures.
+pub(super) fn counted_retries(
+    loop_node: Node,
+    retries: &[RetryPath],
+    src: &str,
+) -> Option<RetryBound> {
+    let body = body(loop_node, Lang::Rust)?;
+    if loop_node.has_error() {
+        return None;
+    }
+    let proof = Loop {
+        node: loop_node,
+        body,
+        statements: statements(body),
+        src,
+        lang: Lang::Rust,
+    };
+    let mut checks: Vec<String> = Vec::new();
+    let mut open = Vec::new();
+    for retry in retries {
+        match proof.bounded_retry(retry) {
+            Some(check) if !checks.contains(&check) => checks.push(check),
+            Some(_) => {}
+            None => open.push(line(retry.site).to_string()),
+        }
+    }
+    if checks.is_empty() {
+        return None;
+    }
+    let checks = checks.join(", ");
+    Some(if open.is_empty() {
+        RetryBound::Counter(checks)
+    } else {
+        RetryBound::UnknownStateProgress(format!(
+            "the counter check {checks} does not bound the retry at line {}",
+            open.join(", ")
+        ))
+    })
+}
+
 pub(super) fn true_conjuncts(n: Node) -> Vec<Node> {
     if n.kind() == "parenthesized_expression" {
         return n.named_child(0).map_or_else(Vec::new, true_conjuncts);
@@ -587,6 +638,19 @@ impl<'tree> Loop<'tree, '_> {
     }
 
     fn counter_step(&self, name: &str, direction: Direction) -> bool {
+        for &stmt in &self.statements {
+            if has_continue(stmt, self.src, self.lang) {
+                return false;
+            }
+            if self.steps(stmt, name, direction) {
+                return self.unchanged(name, Some(stmt));
+            }
+        }
+        false
+    }
+
+    /// The statement moves the counter a positive integer toward its limit.
+    fn steps(&self, stmt: Node, name: &str, direction: Direction) -> bool {
         let step = match direction {
             Direction::Up => '+',
             Direction::Down => '-',
@@ -595,26 +659,103 @@ impl<'tree> Loop<'tree, '_> {
             Lang::PowerShell => format!("${name}"),
             _ => name.to_owned(),
         };
-        for &stmt in &self.statements {
-            if has_continue(stmt, self.src, self.lang) {
-                return false;
-            }
-            let s = self.t(stmt).trim_end_matches(';').to_owned();
-            let offset = s
-                .strip_prefix(&format!("{variable}{step}="))
-                .or_else(|| s.strip_prefix(&format!("{variable}={variable}{step}")))
-                .or_else(|| {
-                    s.strip_prefix(&format!("{variable}=$(({variable}{step}"))
-                        .and_then(|s| s.strip_suffix("))"))
-                });
-            let increment = matches!(self.lang, Lang::JavaScript | Lang::PowerShell)
-                && (s == format!("{variable}{step}{step}")
-                    || s == format!("{step}{step}{variable}"));
-            if increment || offset.and_then(integer).is_some_and(|n| n > 0) {
-                return self.unchanged(name, Some(stmt));
+        let s = self.t(stmt).trim_end_matches(';').to_owned();
+        let offset = s
+            .strip_prefix(&format!("{variable}{step}="))
+            .or_else(|| s.strip_prefix(&format!("{variable}={variable}{step}")))
+            .or_else(|| {
+                s.strip_prefix(&format!("{variable}=$(({variable}{step}"))
+                    .and_then(|s| s.strip_suffix("))"))
+            });
+        let increment = matches!(self.lang, Lang::JavaScript | Lang::PowerShell)
+            && (s == format!("{variable}{step}{step}") || s == format!("{step}{step}{variable}"));
+        increment || offset.and_then(integer).is_some_and(|n| n > 0)
+    }
+
+    /// A comparison of a loop-local integer counter with a fixed limit, and the direction a
+    /// step must take to reach the exit.
+    fn counter_check(&self, cond: Node, loop_condition: bool) -> Option<(String, Direction)> {
+        let (lhs, op, rhs) = operands(cond, self.src, self.lang)?;
+        let mut direction = match op.as_str() {
+            ">" | ">=" => Direction::Up,
+            "<" | "<=" => Direction::Down,
+            _ => return None,
+        };
+        if loop_condition {
+            direction = direction.reversed();
+        }
+        [(&lhs, &rhs, direction), (&rhs, &lhs, direction.reversed())]
+            .into_iter()
+            .find_map(|(value, limit, direction)| {
+                let limit = variable(limit, self.lang).or_else(|| integer(limit).map(|_| ""))?;
+                let counter = variable(value, self.lang)?;
+                (counter != limit
+                    && (limit.is_empty() || self.unchanged(limit, None))
+                    && self
+                        .initial_value(counter)
+                        .is_some_and(|v| integer(&v).is_some()))
+                .then(|| (counter.to_owned(), direction))
+            })
+    }
+
+    /// The check that bounds one retry: a counter stepped on its cycle, written nowhere else on
+    /// it, and compared with a fixed limit by an exit that the cycle passes.
+    fn bounded_retry(&self, retry: &RetryPath<'tree>) -> Option<String> {
+        let path = &retry.statements;
+        let mut checks: Vec<(Node, Option<usize>, bool)> = Vec::new();
+        if let Some(cond) = self.node.child_by_field_name("condition") {
+            checks.push((cond, None, true));
+        }
+        // A guard ahead of the failing statement runs on every pass that reaches the error.
+        for &stmt in &self.statements[..retry.top] {
+            if let Some(cond) = self.exiting_guard(stmt) {
+                checks.push((cond, None, false));
             }
         }
-        false
+        for (i, &stmt) in path.iter().enumerate() {
+            if let Some(cond) = self.exiting_guard(stmt) {
+                checks.push((cond, Some(i), false));
+            }
+        }
+        checks.into_iter().find_map(|(cond, at, loop_condition)| {
+            let (counter, direction) = self.counter_check(cond, loop_condition)?;
+            let ahead = &self.statements[..retry.top];
+            let (step, reach) = match ahead.iter().find(|&&n| self.steps(n, &counter, direction)) {
+                Some(&step) => (step, at.unwrap_or(0)),
+                None => {
+                    let i = path
+                        .iter()
+                        .position(|&n| self.steps(n, &counter, direction))?;
+                    (path[i], at.unwrap_or(0).max(i))
+                }
+            };
+            let skips = path[..reach]
+                .iter()
+                .any(|&n| has_continue(n, self.src, self.lang));
+            let ahead = (self.body.start_byte(), retry.operation_end);
+            let rewrites = self.writes_in(self.body, &counter, ahead, step)
+                || path.iter().any(|&n| self.writes(n, &counter, Some(step)));
+            (!skips && !rewrites).then(|| self.at(cond, text(cond, self.src).trim()))
+        })
+    }
+
+    /// A write of `name` by a node that lies within the byte range `[start, end)`.
+    fn writes_in(
+        &self,
+        node: Node,
+        name: &str,
+        (start, end): (usize, usize),
+        except: Node,
+    ) -> bool {
+        if node.start_byte() >= end || node.end_byte() <= start {
+            return false;
+        }
+        if node.start_byte() >= start && node.end_byte() <= end {
+            return self.writes(node, name, Some(except));
+        }
+        named_children(node)
+            .into_iter()
+            .any(|child| self.writes_in(child, name, (start, end), except))
     }
 
     fn unchanged(&self, name: &str, except: Option<Node>) -> bool {
@@ -873,7 +1014,15 @@ fn variable(s: &str, lang: Lang) -> Option<&str> {
 }
 
 fn integer(s: &str) -> Option<i64> {
-    s.replace('_', "").parse().ok()
+    let digits = s.replace('_', "");
+    // A Rust literal may carry its integer type (`0u32`).
+    let digits = [
+        "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+    ]
+    .iter()
+    .find_map(|suffix| digits.strip_suffix(suffix))
+    .unwrap_or(&digits);
+    digits.parse().ok()
 }
 
 fn simple(s: &str) -> bool {

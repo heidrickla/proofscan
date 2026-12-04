@@ -480,6 +480,8 @@ pub fn run(
         repos: vec![format!("{}@{rev}", root.display())],
         profiles: vec![],
         files: changed.len(),
+        scanned_paths: vec![],
+        has_checked_sites: !findings.is_empty(),
         functions: 0,
         unparsed: vec![],
         diff: Some(base.to_string()),

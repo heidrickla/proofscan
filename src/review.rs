@@ -231,6 +231,8 @@ mod tests {
             repos: vec![],
             profiles: vec![],
             files: 0,
+            scanned_paths: vec![],
+            has_checked_sites: !findings.is_empty(),
             functions: 0,
             unparsed: vec![],
             diff: Some("base".into()),

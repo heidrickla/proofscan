@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Merges with the central configuration in heidrickla/coderabbit: entries here come
+# first, and central rules whose path or name is not repeated here still apply.
+inheritance: true
+
+reviews:
+  path_filters:
+    - "!acceptance/**"
+  path_instructions:
+    - path: "src/**/*.rs"
+      instructions: >-
+        proofscan's verdicts (proven, violated, unknown) must be stable and
+        sound. Flag a change that can turn unknown into proven without new
+        evidence, output whose order depends on HashMap iteration or directory
+        read order, and timing or file counts leaking into a verdict. A finding
+        must name its file and line in the scanned repository.

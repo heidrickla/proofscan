@@ -56,6 +56,11 @@ pub struct Report {
     pub repos: Vec<String>,
     pub profiles: Vec<String>,
     pub files: usize,
+    /// Sorted unique repository-relative paths for which scan extraction succeeded.
+    pub scanned_paths: Vec<String>,
+    /// Whether a selected question produced a site verdict before diff filtering.
+    #[serde(skip)]
+    pub has_checked_sites: bool,
     pub functions: usize,
     pub unparsed: Vec<(String, String)>,
     pub diff: Option<String>,
@@ -160,6 +165,8 @@ pub fn join(parts: Vec<Report>, questions: &[u8], profiles: Vec<String>) -> Repo
         repos: vec![],
         profiles,
         files: 0,
+        scanned_paths: vec![],
+        has_checked_sites: false,
         functions: 0,
         unparsed: vec![],
         diff: None,
@@ -172,6 +179,8 @@ pub fn join(parts: Vec<Report>, questions: &[u8], profiles: Vec<String>) -> Repo
         let name = part.repos.first().cloned().unwrap_or_default();
         out.repos.extend(part.repos);
         out.files += part.files;
+        out.scanned_paths.extend(part.scanned_paths);
+        out.has_checked_sites |= part.has_checked_sites;
         out.functions += part.functions;
         out.unparsed.extend(part.unparsed);
         out.millis += part.millis;
@@ -204,6 +213,8 @@ pub fn join(parts: Vec<Report>, questions: &[u8], profiles: Vec<String>) -> Repo
         qs.retain(|q| q.question != 8);
     }
     out.questions = qs;
+    out.scanned_paths.sort_unstable();
+    out.scanned_paths.dedup();
     out
 }
 

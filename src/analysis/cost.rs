@@ -283,15 +283,13 @@ impl<'a> Analysis<'a> {
                         module = "";
                     }
                     let module = module.strip_prefix("self::").unwrap_or(module);
-                    let here = &f.files[file as usize];
                     let mut candidates = f.funcs.iter().enumerate().filter(|(_, x)| {
                         let there = &f.files[x.file as usize];
                         x.kind == ScopeKind::Function
                             && x.name == name
                             && !x.test
                             && x.class.is_none()
-                            && here.repo == there.repo
-                            && here.lang == there.lang
+                            && self.g.reach.reaches(f, file, x.file)
                             && (module.is_empty()
                                 || if matches!(module, "crate" | "self") {
                                     file == x.file

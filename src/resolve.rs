@@ -8,7 +8,7 @@
 //! a module path (an import or a qualified name); a match by name stays in the caller's repository.
 
 use crate::facts::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub struct Graph {
     /// caller, callee, call site, exact
@@ -19,6 +19,169 @@ pub struct Graph {
     pub offset: HashMap<(Id, Id), u32>,
     /// Calls by a method name more than `MAX_DISPATCH` in-repo methods share, not followed.
     pub wide: usize,
+    /// What code in each file can name: the bound on every pairing of two functions by name.
+    pub reach: Reach,
+}
+
+/// What code in one file can name in another. Every rule that pairs two functions by name and
+/// not by a resolved call (a double with the production code it stands in for) pairs only within
+/// this bound. Code reaches its own repository and language. Rust code reaches its own Cargo
+/// package and the packages it depends on (normal, dev and build, transitively) by the manifests
+/// scanned; a Rust file under no scanned manifest belongs to the package its path implies (the
+/// directory above `src/`, `tests/`, `benches/` or `examples/`), which reaches no other.
+pub struct Reach {
+    /// The package of each Rust file, by index into `closure`.
+    package: Vec<Option<usize>>,
+    /// The packages each package reaches, itself included.
+    closure: Vec<HashSet<usize>>,
+}
+
+/// The directory of a repository-relative path; "" at the top.
+fn dir_of(path: &str) -> &str {
+    path.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+}
+
+/// `dir` joined with a relative path, `.` and `..` resolved; None when it climbs above the top.
+fn join(dir: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    for p in rel.split(['/', '\\']) {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p => parts.push(p),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Whether `path` lies under directory `dir` ("" is the top).
+fn under(path: &str, dir: &str) -> bool {
+    dir.is_empty() || path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
+}
+
+/// The package a Rust path implies without a manifest: the directory above its `src/` (or
+/// `tests/`, `benches/`, `examples/`) directory.
+fn implied_package(path: &str) -> &str {
+    let mut at = 0;
+    for part in path.split('/') {
+        // A directory of that name, never the file's own name.
+        if matches!(part, "src" | "tests" | "benches" | "examples") && at + part.len() < path.len()
+        {
+            return path[..at].trim_end_matches('/');
+        }
+        at += part.len() + 1;
+    }
+    dir_of(path)
+}
+
+impl Reach {
+    pub fn new(f: &Facts) -> Reach {
+        // Packages by (repository, root directory); a workspace root alone holds no code.
+        let mut roots: Vec<(Id, String)> = vec![];
+        let mut index: HashMap<(Id, String), usize> = HashMap::new();
+        let mut add = |roots: &mut Vec<(Id, String)>, repo: Id, root: &str| -> usize {
+            *index.entry((repo, root.to_string())).or_insert_with(|| {
+                roots.push((repo, root.to_string()));
+                roots.len() - 1
+            })
+        };
+        for m in f.packages.iter().filter(|m| !m.name.is_empty()) {
+            let file = &f.files[m.file as usize];
+            add(&mut roots, file.repo, dir_of(&file.path));
+        }
+        let manifest_roots = roots.len();
+        let mut package = vec![None; f.files.len()];
+        for (i, file) in f.files.iter().enumerate() {
+            if file.lang != Lang::Rust {
+                continue;
+            }
+            // The deepest manifest above the file, else the package its path implies.
+            let owner = roots[..manifest_roots]
+                .iter()
+                .enumerate()
+                .filter(|(_, (repo, root))| *repo == file.repo && under(&file.path, root))
+                .max_by_key(|(_, (_, root))| root.len())
+                .map(|(k, _)| k);
+            package[i] = Some(match owner {
+                Some(k) => k,
+                None => add(&mut roots, file.repo, implied_package(&file.path)),
+            });
+        }
+        // Dependency edges: by path, else through the workspace's own entry, else by name.
+        let mut edges: Vec<Vec<usize>> = vec![vec![]; roots.len()];
+        let by_root = |repo: Id, root: &str| index_of(&roots, repo, root);
+        for m in f.packages.iter().filter(|m| !m.name.is_empty()) {
+            let file = &f.files[m.file as usize];
+            let dir = dir_of(&file.path);
+            let Some(from) = by_root(file.repo, dir) else {
+                continue;
+            };
+            for (name, path) in &m.deps {
+                let via_workspace = || {
+                    f.packages
+                        .iter()
+                        .filter(|w| {
+                            let wf = &f.files[w.file as usize];
+                            wf.repo == file.repo && under(&file.path, dir_of(&wf.path))
+                        })
+                        .find_map(|w| {
+                            let wdir = dir_of(&f.files[w.file as usize].path);
+                            w.workspace_deps
+                                .iter()
+                                .find(|(n, _)| n == name)
+                                .and_then(|(_, p)| p.as_deref().and_then(|p| join(wdir, p)))
+                        })
+                };
+                let target = path
+                    .as_deref()
+                    .and_then(|p| join(dir, p))
+                    .or_else(via_workspace)
+                    .and_then(|root| by_root(file.repo, &root));
+                match target {
+                    Some(t) => edges[from].push(t),
+                    None => edges[from].extend(f.packages.iter().filter_map(|o| {
+                        let of = &f.files[o.file as usize];
+                        (o.name == *name && of.repo == file.repo)
+                            .then(|| by_root(of.repo, dir_of(&of.path)))
+                            .flatten()
+                    })),
+                }
+            }
+        }
+        let closure = (0..roots.len())
+            .map(|start| {
+                let mut seen = HashSet::from([start]);
+                let mut queue = vec![start];
+                while let Some(p) = queue.pop() {
+                    for &q in &edges[p] {
+                        if seen.insert(q) {
+                            queue.push(q);
+                        }
+                    }
+                }
+                seen
+            })
+            .collect();
+        Reach { package, closure }
+    }
+
+    /// Whether code in file `from` can name an item of file `to`.
+    pub fn reaches(&self, f: &Facts, from: Id, to: Id) -> bool {
+        let (a, b) = (&f.files[from as usize], &f.files[to as usize]);
+        if a.repo != b.repo || a.lang != b.lang {
+            return false;
+        }
+        match (self.package[from as usize], self.package[to as usize]) {
+            (Some(p), Some(q)) => self.closure[p].contains(&q),
+            _ => true,
+        }
+    }
+}
+
+fn index_of(roots: &[(Id, String)], repo: Id, root: &str) -> Option<usize> {
+    roots.iter().position(|(r, d)| *r == repo && d == root)
 }
 
 /// The most in-repo methods a call by name alone is taken to reach.
@@ -237,6 +400,7 @@ pub fn build(f: &Facts) -> Graph {
         targets: HashMap::new(),
         offset: HashMap::new(),
         wide: 0,
+        reach: Reach::new(f),
     };
     for c in &f.calls {
         let site = &f.sites[c.site as usize];
@@ -417,4 +581,73 @@ pub fn build(f: &Facts) -> Graph {
         g.targets.insert(c.site, out);
     }
     g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang;
+
+    /// Facts of a tree of (path, text), as the loader absorbs them.
+    fn facts(files: &[(&str, &str)]) -> Facts {
+        let mut f = Facts::default();
+        for (rel, text) in files {
+            let l = lang::lang_of(std::path::Path::new(rel)).unwrap();
+            f.absorb(lang::extract(rel, text, l));
+        }
+        f
+    }
+
+    fn file(f: &Facts, path: &str) -> Id {
+        f.files.iter().position(|x| x.path == path).unwrap() as Id
+    }
+
+    #[test]
+    fn reach_follows_the_cargo_graph_and_nothing_else() {
+        let f = facts(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"tools/*\"]\n\n[workspace.dependencies]\nshared = { path = \"tools/shared\" }\n",
+            ),
+            (
+                "tools/app/Cargo.toml",
+                "[package]\nname = \"app\"\n\n[dependencies]\nlib = { path = \"../lib\" }\n\n[dev-dependencies]\nshared = { workspace = true }\n",
+            ),
+            (
+                "tools/lib/Cargo.toml",
+                "[package]\nname = \"lib\"\n\n[target.'cfg(unix)'.dependencies]\nbase = \"0.1\"\n",
+            ),
+            ("tools/base/Cargo.toml", "[package]\nname = \"base\"\n"),
+            ("tools/shared/Cargo.toml", "[package]\nname = \"shared\"\n"),
+            ("tools/other/Cargo.toml", "[package]\nname = \"other\"\n"),
+            ("tools/app/src/main.rs", "fn main() {}\n"),
+            ("tools/app/tests/flow.rs", "fn t() {}\n"),
+            ("tools/lib/src/lib.rs", "pub fn run() {}\n"),
+            ("tools/base/src/lib.rs", "pub fn run() {}\n"),
+            ("tools/shared/src/lib.rs", "pub fn run() {}\n"),
+            ("tools/other/src/lib.rs", "pub fn run() {}\n"),
+            ("loose/src/a.rs", "pub fn run() {}\n"),
+            ("loose/tests/b.rs", "fn t() {}\n"),
+            ("py/app.py", "def run():\n    pass\n"),
+        ]);
+        let r = Reach::new(&f);
+        let reaches = |a: &str, b: &str| r.reaches(&f, file(&f, a), file(&f, b));
+        let test = "tools/app/tests/flow.rs";
+        // Its own package, a path dependency, its dependency's dependency by name, and a
+        // workspace dependency.
+        assert!(reaches(test, "tools/app/src/main.rs"));
+        assert!(reaches(test, "tools/lib/src/lib.rs"));
+        assert!(reaches(test, "tools/base/src/lib.rs"));
+        assert!(reaches(test, "tools/shared/src/lib.rs"));
+        // Never a package it does not depend on, nor back up the graph, nor another language.
+        assert!(!reaches(test, "tools/other/src/lib.rs"));
+        assert!(!reaches("tools/lib/src/lib.rs", "tools/app/src/main.rs"));
+        assert!(!reaches(test, "py/app.py"));
+        // Without a manifest a path implies its package, which reaches no other.
+        assert!(reaches("loose/tests/b.rs", "loose/src/a.rs"));
+        assert!(!reaches("loose/tests/b.rs", "tools/lib/src/lib.rs"));
+        assert_eq!(implied_package("tools/x/src/a/b.rs"), "tools/x");
+        assert_eq!(implied_package("src/main.rs"), "");
+        assert_eq!(implied_package("tools/x/tests.rs"), "tools/x");
+    }
 }

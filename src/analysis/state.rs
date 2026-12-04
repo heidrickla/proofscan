@@ -1420,7 +1420,10 @@ impl<'a> Analysis<'a> {
                             .is_some_and(|w| w.iter().any(|k| stores.contains(k)))
                     })
                 }) || st.own_write.iter().any(|(g, k)| {
-                    f.funcs[*g as usize].name == c.name && k.iter().any(|x| stores.contains(x))
+                    let g = &f.funcs[*g as usize];
+                    g.name == c.name
+                        && self.g.reach.reaches(f, cs.file, g.file)
+                        && k.iter().any(|x| stores.contains(x))
                 }) || c
                     .str_args
                     .iter()

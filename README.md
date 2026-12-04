@@ -17,6 +17,34 @@ proofscan checks a repository for classes of defect that pass review and tests, 
 
 What each question proves, what it assumes, which rules are heuristic and what stays unknown: [docs/questions.md](docs/questions.md).
 
+## Quickstart
+
+| | |
+|---|---|
+| Requires | Linux, macOS or Windows; the stable Rust toolchain (edition 2024) to build; libz3 4.13 or later only for the policy comparison (`--features smt`) |
+| Install | `cargo install --path . --locked` |
+| Documentation | [docs/questions.md](docs/questions.md), [docs/acceptance.md](docs/acceptance.md) |
+| Contributing | the commands under [Checks](#checks) must pass |
+| License | [LICENSE](LICENSE) |
+
+Scan this repository's own source:
+
+```bash
+proofscan scan . --scope src
+```
+
+Expected result: a first line naming the version, the file and function counts, then one line per question, ending in exit status 0 when nothing is violated.
+
+```text
+proofscan 0.1.0 4bcd843: . (33 files, 614 functions, 186 ms)
+Q1 One source per fact      proven   proven 9 violated 0 unknown 0
+Q2 Provenance of stand-ins  unknown  proven 0 violated 0 unknown 0; not checked: no wire declared ([[q2.wire]]), so fixture literals are not traced
+Q3 Check and use together   proven   proven 0 violated 0 unknown 0
+...
+```
+
+A question with no site to judge is unknown and names what it did not check; declare the wire or entry points in `proofscan.toml` (see Configuration) to turn it into an answer.
+
 ## Build
 
 ```bash
@@ -101,9 +129,11 @@ proofscan tally cases.toml --record stale-status "app/server.py:1290 at 5d262b2"
 
 `--json` gives the full report on any command; `--all` also lists proven sites.
 
+Scan reports include `scanned_paths`, the repository-relative source paths successfully parsed under the effective configuration and scope. Diff filtering limits findings, so a path can appear in the roster without any finding on a changed line. A sweep lists the union of relative paths across its repositories.
+
 Facts are cached per file by its path and bytes and the build of proofscan that parsed it, in `PROOFSCAN_CACHE` or the user cache directory (`%LOCALAPPDATA%\proofscan`, `$XDG_CACHE_HOME/proofscan` or `~/.cache/proofscan`). A build's entries not used for a week are removed on the next run. `--no-cache` or `PROOFSCAN_CACHE=off` parses everything again. `PROOFSCAN_TIMING=1` prints the time of each phase and the size of each relation on stderr.
 
-Exit status: 0 when nothing is violated or unknown, 1 on a violation, 2 on an unknown with no violation. `[report] unknown_fails = false` makes unknowns exit 0.
+`proofscan scan` exits 0 after a check with no blocking verdicts, 1 on a violation, 2 on an unknown with no violation, and 3 if no source files match or no questions produce a site verdict. `[report] unknown_fails = false` allows unknown verdicts.
 
 ## Configuration
 
@@ -129,13 +159,15 @@ reason = "refuses known attribution lines; publishing is also checked by review"
 
 ## Pre-push gate
 
-A repository opts in by adding `proofscan.toml` at its root. `proofscan gate` is the gate: with no `proofscan.toml` it passes and says the repository is not opted in, so it can run in every repository; otherwise it scans what the change from `--base` (default the upstream branch) touched and exits 1 on a violation, 2 on an unknown with `--strict`, and 3 when there is no upstream and no base:
+`proofscan gate` requires a root `proofscan.toml`. It reports findings from the change against `--base`, which defaults to the upstream branch.
 
 ```bash
 proofscan gate .
 ```
 
-`proofscan scan . --diff @{upstream}` is the same scan without the opt-in check, failing on an unknown too unless `unknown_fails = false`. A finding is the change's when its site is on a changed line, or when its witness passes a changed line and the base commit does not have the same finding (question, rule, file and message). A finding the base already had stays out even when the change edits a line its witness passes.
+The gate exits 1 on a violation, 2 on an unknown with `--strict`, and 3 if the config or base is unavailable, no source files match, or no questions produce a site verdict. It measures scan coverage before filtering the findings to the diff.
+
+`proofscan scan . --diff @{upstream}` uses the built-in configuration defaults when the root config is absent and follows `unknown_fails` for unknown verdicts. A finding is the change's when its site is on a changed line, or when its witness passes a changed line and the base commit does not have the same finding (question, rule, file and message). A finding the base already had stays out even when the change edits a line its witness passes.
 
 For a root-cause sweep after a defect is found, run its question over every repository to find the other instances:
 

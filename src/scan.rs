@@ -28,6 +28,8 @@ impl Source {
 
 pub struct Loaded {
     pub facts: Facts,
+    /// Repository-relative source paths whose extraction succeeded.
+    pub scanned_paths: Vec<String>,
     /// Every file read, for wire captures and provenance markers: (path, content).
     pub texts: Vec<(String, String)>,
 }
@@ -106,18 +108,24 @@ pub fn load(
         }
     }
     let cache = cache_dir();
-    let parsed: Vec<Facts> = files
+    let parsed: Vec<(&str, Facts)> = files
         .par_iter()
         .filter_map(|(rel, text)| {
-            lang::lang_of(Path::new(rel)).map(|l| cached_extract(cache.as_deref(), rel, text, l))
+            lang::lang_of(Path::new(rel))
+                .map(|l| (rel.as_str(), cached_extract(cache.as_deref(), rel, text, l)))
         })
         .collect();
     let mut facts = Facts::default();
-    for f in parsed {
+    let mut scanned_paths = Vec::new();
+    for (rel, f) in parsed {
+        if f.unparsed.is_empty() {
+            scanned_paths.push(rel.to_owned());
+        }
         facts.absorb(f);
     }
     Ok(Loaded {
         facts,
+        scanned_paths,
         texts: files,
     })
 }
@@ -215,7 +223,11 @@ static FACTS_BUILD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 });
 
 /// Every blob at `rev` that `keep` accepts, through one `git cat-file --batch`.
-fn read_rev(root: &Path, rev: &str, keep: &dyn Fn(&str) -> bool) -> Result<Vec<(String, String)>> {
+pub(crate) fn read_rev(
+    root: &Path,
+    rev: &str,
+    keep: &dyn Fn(&str) -> bool,
+) -> Result<Vec<(String, String)>> {
     let ls = Command::new("git")
         .arg("-C")
         .arg(root)

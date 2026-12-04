@@ -562,10 +562,13 @@ impl<'a> Rs<'a> {
         });
     }
 
-    /// A `loop` that swallows an `Err` and goes round again.
+    /// A loop that handles an `Err` and goes round again.
     fn retry(&mut self, n: Node, scope: Id, ctx: &Ctx) {
         let t = self.t(n);
         let legacy = n.kind() == "loop_expression";
+        // A `for` or `while let` takes fresh input on each pass. A `loop`, or a `while` whose
+        // retry leaves its condition alone, runs the operation again on the same input.
+        let same_input = legacy || retry::retry_ignores_condition(n, self.src);
         let candidate =
             retry::retries_operation(n, self.src) || legacy && retry::unmodeled_retry(n, self.src);
         let progress = legacy
@@ -578,6 +581,7 @@ impl<'a> Rs<'a> {
                     .then(|| bounds::prove(n, self.src, Lang::Rust))
                     .flatten()
             })
+            .or_else(|| candidate.then(|| retry::counted(n, self.src)).flatten())
             .or_else(|| {
                 (candidate && t.contains(".push_back("))
                     .then(|| retry::unproven_requeue(n, self.src))
@@ -589,7 +593,7 @@ impl<'a> Rs<'a> {
                     .flatten()
             })
             .or_else(|| {
-                (candidate && (legacy || t.contains(".push_back(")))
+                (candidate && (same_input || t.contains(".push_back(")))
                     .then(|| bounds::fallback(t, Lang::Rust))
             })
             .or_else(|| {

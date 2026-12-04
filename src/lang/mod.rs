@@ -5,7 +5,7 @@ mod retry;
 pub mod rust;
 pub mod script;
 
-use crate::facts::{Facts, File, Lang};
+use crate::facts::{Facts, File, Lang, Package};
 use std::path::Path;
 use tree_sitter::Node;
 
@@ -286,7 +286,59 @@ pub fn host_shell(src: &str, host: ShellHost) -> String {
     out.join("\n")
 }
 
+/// A `Cargo.toml`'s package name and dependencies; None when it is not a manifest or names no
+/// package and no workspace.
+fn manifest(src: &str) -> Option<Package> {
+    let doc: toml::Table = toml::from_str(src).ok()?;
+    let deps_of = |t: Option<&toml::Value>| -> Vec<(String, Option<String>)> {
+        let Some(t) = t.and_then(|v| v.as_table()) else {
+            return vec![];
+        };
+        t.iter()
+            .map(|(key, v)| {
+                let name = v.get("package").and_then(|p| p.as_str()).unwrap_or(key);
+                let path = v.get("path").and_then(|p| p.as_str()).map(str::to_string);
+                (name.to_string(), path)
+            })
+            .collect()
+    };
+    let tables = |t: &toml::Table| -> Vec<(String, Option<String>)> {
+        ["dependencies", "dev-dependencies", "build-dependencies"]
+            .iter()
+            .flat_map(|k| deps_of(t.get(*k)))
+            .collect()
+    };
+    let package = doc
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str());
+    let workspace = doc.get("workspace");
+    if package.is_none() && workspace.is_none() {
+        return None;
+    }
+    let mut deps = tables(&doc);
+    // `[target.'cfg(...)'.dependencies]` and the like.
+    for t in doc
+        .get("target")
+        .and_then(|t| t.as_table())
+        .into_iter()
+        .flat_map(|t| t.values())
+        .filter_map(|v| v.as_table())
+    {
+        deps.extend(tables(t));
+    }
+    Some(Package {
+        file: 0,
+        name: package.unwrap_or_default().to_string(),
+        deps,
+        workspace_deps: deps_of(workspace.and_then(|w| w.get("dependencies"))),
+    })
+}
+
 pub fn extract(rel: &str, src: &str, lang: Lang) -> Facts {
+    let package = (rel.replace('\\', "/").rsplit('/').next() == Some("Cargo.toml"))
+        .then(|| manifest(src))
+        .flatten();
     let hosted;
     let src = match shell_host(rel) {
         Some(h) => {
@@ -311,6 +363,7 @@ pub fn extract(rel: &str, src: &str, lang: Lang) -> Facts {
     if let Err(e) = res {
         facts.unparsed.push((rel.to_string(), e.to_string()));
     }
+    facts.packages.extend(package);
     facts
 }
 

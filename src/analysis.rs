@@ -1326,7 +1326,8 @@ impl<'a> Analysis<'a> {
             }
             for &j in prod.get(d.name.as_str()).into_iter().flatten() {
                 let p = &f.funcs[j];
-                if i == j {
+                // A double stands in only for what its own code can call.
+                if i == j || !self.g.reach.reaches(f, d.file, p.file) {
                     continue;
                 }
                 if d.trait_name.is_some() && p.trait_name.is_some() && d.trait_name != p.trait_name

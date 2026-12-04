@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DEFAULTS: &str = include_str!("defaults.toml");
 const PROFILES: &str = include_str!("profiles.toml");
@@ -292,34 +292,72 @@ fn merge(base: &mut toml::Value, over: toml::Value) {
     }
 }
 
+/// Where a repository's own configuration is read from.
+#[derive(Clone, Copy)]
+enum Own<'a> {
+    /// This file, or `<root>/proofscan.toml` in the working tree when none is named.
+    Tree(Option<&'a Path>),
+    /// `proofscan.toml` as committed at this revision, read from git objects.
+    Rev(&'a str),
+}
+
 impl Config {
     /// Defaults, then each profile named or detected, then `config` (or `<root>/proofscan.toml`).
     pub fn load(root: &Path, config: Option<&Path>) -> Result<Config> {
-        Self::build(&[(root, config)])
+        Self::build(&[(root, Own::Tree(config))])
+    }
+
+    /// As `load`, but without `config` the repository's file is `proofscan.toml` as committed at
+    /// `rev`, none there meaning none: a past revision is judged by its own configuration.
+    pub fn load_at(root: &Path, rev: &str, config: Option<&Path>) -> Result<Config> {
+        let own = config.map_or(Own::Rev(rev), |c| Own::Tree(Some(c)));
+        Self::build(&[(root, own)])
     }
 
     /// One configuration for a sweep over several repositories: each profile any of them names
     /// or matches, applied once, then each repository's own file in order.
     pub fn load_many(roots: &[&Path]) -> Result<Config> {
-        Self::build(&roots.iter().map(|r| (*r, None)).collect::<Vec<_>>())
+        Self::build(
+            &roots
+                .iter()
+                .map(|r| (*r, Own::Tree(None)))
+                .collect::<Vec<_>>(),
+        )
     }
 
-    fn build(repos: &[(&Path, Option<&Path>)]) -> Result<Config> {
+    fn build(repos: &[(&Path, Own)]) -> Result<Config> {
         let mut value: toml::Value = toml::from_str(DEFAULTS).context("built-in defaults")?;
         let mut files = vec![];
-        for (root, config) in repos {
-            let file = config
-                .map(Path::to_path_buf)
-                .or_else(|| Some(root.join("proofscan.toml")).filter(|p| p.is_file()));
-            let repo: Option<toml::Value> = match &file {
-                Some(p) => Some(
-                    toml::from_str(
-                        &std::fs::read_to_string(p)
-                            .with_context(|| format!("reading {}", p.display()))?,
-                    )
-                    .with_context(|| format!("parsing {}", p.display()))?,
-                ),
-                None => None,
+        for (root, own) in repos {
+            // (where it is shown from, the directory its wire captures are named against, text)
+            let text: Option<(String, PathBuf, String)> = match own {
+                Own::Tree(config) => config
+                    .map(Path::to_path_buf)
+                    .or_else(|| Some(root.join("proofscan.toml")).filter(|p| p.is_file()))
+                    .map(|p| {
+                        let text = std::fs::read_to_string(&p)
+                            .with_context(|| format!("reading {}", p.display()))?;
+                        let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+                        anyhow::Ok((p.display().to_string(), dir, text))
+                    })
+                    .transpose()?,
+                Own::Rev(rev) => crate::scan::read_rev(root, rev, &|p| p == "proofscan.toml")?
+                    .pop()
+                    .map(|(p, text)| {
+                        (
+                            format!("{}@{rev}:{p}", root.display()),
+                            root.to_path_buf(),
+                            text,
+                        )
+                    }),
+            };
+            let (file, repo) = match text {
+                Some((shown, dir, text)) => {
+                    let repo: toml::Value =
+                        toml::from_str(&text).with_context(|| format!("parsing {shown}"))?;
+                    (Some((shown, dir)), Some(repo))
+                }
+                None => (None, None),
             };
             files.push((*root, file, repo));
         }
@@ -347,7 +385,7 @@ impl Config {
         }
         // Wire captures named relative to their own configuration file.
         for (_, file, repo) in &mut files {
-            if let (Some(dir), Some(r)) = (file.as_ref().and_then(|p| p.parent()), repo.as_mut())
+            if let (Some((_, dir)), Some(r)) = (file.as_ref(), repo.as_mut())
                 && let Some(wires) = r
                     .get_mut("q2")
                     .and_then(|q| q.get_mut("wire"))
@@ -367,7 +405,7 @@ impl Config {
         }
         let sources: Vec<String> = files
             .iter()
-            .filter_map(|(_, f, _)| f.as_ref().map(|p| p.display().to_string()))
+            .filter_map(|(_, f, _)| f.as_ref().map(|(shown, _)| shown.clone()))
             .collect();
         for (_, _, repo) in files {
             if let Some(r) = repo {

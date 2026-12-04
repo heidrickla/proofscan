@@ -142,9 +142,8 @@ enum Cmd {
     },
     /// Check the built-in Rust counter-probe fixtures with this binary.
     Selfcheck,
-    /// The gate for an opted-in repository: with no `proofscan.toml` at its root it passes and
-    /// says so; otherwise it scans what the change from BASE (default the upstream branch)
-    /// touched and fails on a violation, or on an unknown with --strict.
+    /// Check a change from BASE (default the upstream branch). Requires `proofscan.toml`,
+    /// matching source files, and at least one question checked. Unknowns fail with --strict.
     Gate {
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -225,6 +224,7 @@ fn scan_union(
     let t0 = Instant::now();
     let mut facts = facts::Facts::default();
     let mut texts = vec![];
+    let mut scanned_paths = vec![];
     let mut repo_of_file = vec![];
     // Repositories load in parallel and join in order, so ids and output do not depend on timing.
     let loads: Vec<Result<scan::Loaded>> = {
@@ -246,6 +246,7 @@ fn scan_union(
         repo_of_file.extend(std::iter::repeat_n(name, loaded.facts.files.len()));
         facts.absorb(loaded.facts);
         texts.extend(loaded.texts);
+        scanned_paths.extend(loaded.scanned_paths);
     }
     analysis::timing("load", t0);
     let t = Instant::now();
@@ -269,6 +270,9 @@ fn scan_union(
     a.run();
     let mut findings = std::mem::take(&mut a.findings);
     let mut not_checked = std::mem::take(&mut a.not_checked);
+    let selected = |q| questions.contains(&q) || (questions.is_empty() && q != 8);
+    findings.retain(|f| selected(f.question));
+    let has_checked_sites = !findings.is_empty();
     if let Some(base) = diff {
         let [src] = srcs else {
             anyhow::bail!("a diff applies to one repository")
@@ -310,9 +314,6 @@ fn scan_union(
             f.site = format!("{}/{}", f.repo, f.site);
         }
     }
-    if !questions.is_empty() {
-        findings.retain(|f| questions.contains(&f.question));
-    }
     findings.sort_by(|a, b| {
         (
             a.question, b.verdict, &a.site, &a.rule, &a.message, &a.witness,
@@ -322,12 +323,9 @@ fn scan_union(
             ))
     });
     let mut qs = report::summarize(&findings, &not_checked);
-    if !questions.is_empty() {
-        qs.retain(|q| questions.contains(&q.question));
-    }
-    if !questions.contains(&8) {
-        qs.retain(|q| q.question != 8);
-    }
+    qs.retain(|q| selected(q.question));
+    scanned_paths.sort_unstable();
+    scanned_paths.dedup();
     Ok(Report {
         build: crate::report::BUILD,
         repos: srcs
@@ -339,6 +337,8 @@ fn scan_union(
             .collect(),
         profiles: cfg.applied.clone(),
         files: facts.files.len(),
+        scanned_paths,
+        has_checked_sites,
         functions: facts
             .funcs
             .iter()
@@ -359,6 +359,21 @@ fn emit(r: &Report, json: bool, all: bool) -> Result<()> {
         print!("{}", r.human(all));
     }
     Ok(())
+}
+
+fn emit_scan(r: &Report, json: bool, all: bool, unknown_fails: bool) -> Result<i32> {
+    let empty = match (r.files, r.has_checked_sites) {
+        (0, _) => Some("no matching source files to scan"),
+        (_, false) => Some("no questions checked in the matching source files"),
+        _ => None,
+    };
+    if json || empty.is_none() {
+        emit(r, json, all)?;
+    }
+    if let Some(reason) = empty {
+        anyhow::bail!("{}: {reason}", r.repos.join(", "));
+    }
+    Ok(r.exit_code(unknown_fails))
 }
 
 fn main() {
@@ -402,8 +417,7 @@ fn run() -> Result<i32> {
                 None => Source::Tree(path.clone()),
             };
             let r = scan_repo(&src, &cfg, &scope, diff.as_deref(), &question)?;
-            emit(&r, json, all)?;
-            Ok(r.exit_code(cfg.report.unknown_fails))
+            emit_scan(&r, json, all, cfg.report.unknown_fails)
         }
         Cmd::Sweep {
             question,
@@ -528,29 +542,14 @@ fn run() -> Result<i32> {
             strict,
             json,
         } => {
-            if !path.join("proofscan.toml").is_file() {
-                println!(
-                    "proofscan gate: {} has no proofscan.toml, so it is not opted in; nothing scanned",
-                    path.display()
-                );
-                return Ok(0);
-            }
+            let cfg = Config::load(&path, Some(&path.join("proofscan.toml")))?;
             let base = match base {
                 Some(b) => b,
                 None => diff::upstream(&path)
                     .context("no upstream branch to diff against; pass --base")?,
             };
-            let cfg = Config::load(&path, None)?;
-            let r = scan_repo(&Source::Tree(path.clone()), &cfg, &[], Some(&base), &[])?;
-            emit(&r, json, false)?;
-            let has = |v: report::Verdict| r.findings.iter().any(|f| f.verdict == v);
-            Ok(if has(report::Verdict::Violated) {
-                1
-            } else if strict && has(report::Verdict::Unknown) {
-                2
-            } else {
-                0
-            })
+            let r = scan_repo(&Source::Tree(path), &cfg, &[], Some(&base), &[])?;
+            emit_scan(&r, json, false, strict)
         }
         Cmd::Tally {
             cases,

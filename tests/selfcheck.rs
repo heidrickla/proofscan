@@ -1212,6 +1212,258 @@ fn rust_retry_limit_requires_strict_progress_on_every_back_edge() {
 }
 
 #[test]
+fn rust_retry_counter_bounds_each_retry_cycle() {
+    // A retry is an error handler whose path reaches the back edge. A counter bounds it when the
+    // cycle steps the counter, writes it nowhere else, and passes an exiting check of it.
+    let sources = [
+        (
+            "while_unbounded",
+            "while failures < MAX {
+                match listener.accept() {
+                    Ok(s) => { failures = 0; handle(s); }
+                    Err(_) => continue,
+                }
+            }",
+            "violated",
+        ),
+        (
+            "while_bounded",
+            "while failures < MAX {
+                let (stream, _) = match listener.accept() {
+                    Ok(c) => c,
+                    Err(e) => { log(e); failures += 1; continue; }
+                };
+                failures = 0;
+                handle(stream);
+            }",
+            "proven",
+        ),
+        (
+            "let_else_unbounded",
+            "loop {
+                let Ok(stream) = listener.accept() else { continue; };
+                handle(stream);
+            }",
+            "violated",
+        ),
+        (
+            "let_else_bounded",
+            "loop {
+                if failures >= MAX { return; }
+                let Ok(stream) = listener.accept() else { failures += 1; continue; };
+                failures = 0;
+                handle(stream);
+            }",
+            "proven",
+        ),
+        (
+            "loop_top_bound",
+            "loop {
+                if failures >= MAX { return; }
+                match listener.accept() {
+                    Ok(s) => { failures = 0; handle(s); }
+                    Err(_) => { failures += 1; continue; }
+                }
+            }",
+            "proven",
+        ),
+        (
+            "error_arm_bound",
+            "loop {
+                match listener.accept() {
+                    Ok(s) => { failures = 0; handle(s); }
+                    Err(e) => {
+                        failures += 1;
+                        if failures >= MAX { return; }
+                        continue;
+                    }
+                }
+            }",
+            "proven",
+        ),
+        (
+            "plain",
+            "loop {
+                match listener.accept() {
+                    Ok(s) => handle(s),
+                    Err(_) => continue,
+                }
+            }",
+            "violated",
+        ),
+        (
+            // The retry moves what the condition reads, so the condition may bound it.
+            "while_progress",
+            "while pos < len {
+                match read_at(pos) {
+                    Ok(n) => pos += n,
+                    Err(_) => { pos += SECTOR; continue; }
+                }
+            }",
+            "absent",
+        ),
+        (
+            "one_path_unbounded",
+            "while failures < MAX {
+                match listener.accept() {
+                    Ok(s) => handle(s),
+                    Err(_) => { failures += 1; continue; }
+                }
+                match flush() {
+                    Ok(_) => {}
+                    Err(_) => continue,
+                }
+            }",
+            "unknown",
+        ),
+        (
+            // A full pool drops the new connection; the next pass accepts another.
+            "shed_after_accept",
+            "while failures < MAX {
+                let Ok(stream) = listener.accept() else { failures += 1; continue; };
+                failures = 0;
+                let Ok(slot) = slots.try_acquire() else { continue; };
+                handle(stream, slot);
+            }",
+            "proven",
+        ),
+        (
+            // A frame that is not data is skipped; the next pass polls another.
+            "skip_polled_frame",
+            "loop {
+                let frame = poll_frame(&mut body).await;
+                match frame {
+                    None => break,
+                    Some(Ok(frame)) => {
+                        let Ok(data) = frame.into_data() else { continue; };
+                        collected.extend(data);
+                    }
+                    Some(Err(e)) => return,
+                }
+            }",
+            "absent",
+        ),
+        (
+            // The result is fresh, but the command that produced it is what runs again.
+            "rerun_after_result",
+            "loop {
+                let r = match run_once(cmd) {
+                    Ok(r) => r,
+                    Err(_) => return,
+                };
+                match decide(r) {
+                    Ok(_) => return,
+                    Err(_) => pause(),
+                }
+            }",
+            "violated",
+        ),
+        (
+            "let_else_same_input",
+            "loop {
+                let line = buffer.clone();
+                let Ok(v) = parse(&line) else { continue; };
+                handle(v);
+            }",
+            "violated",
+        ),
+        (
+            // A message received on this pass is skipped when it does not parse.
+            "skip_received_item",
+            "loop {
+                let Some(msg) = rx.recv() else { return; };
+                let Ok(cmd) = parse(&msg) else { continue; };
+                run(cmd);
+            }",
+            "absent",
+        ),
+        (
+            // `ping` succeeds without taking input, so the parse runs on the same line.
+            "success_without_input",
+            "loop {
+                let Ok(()) = ping() else { return; };
+                let Ok(v) = parse(&line) else { continue; };
+                handle(v);
+            }",
+            "violated",
+        ),
+        (
+            "accept_retry_unbounded",
+            "loop {
+                let Ok((sock, peer)) = listener.accept() else { pause(); continue; };
+                spawn(sock, peer);
+            }",
+            "violated",
+        ),
+        (
+            "reset_on_the_cycle",
+            "loop {
+                failures = 0;
+                if failures >= MAX { return; }
+                match listener.accept() {
+                    Ok(s) => handle(s),
+                    Err(_) => { failures += 1; continue; }
+                }
+            }",
+            "violated",
+        ),
+        (
+            "back_edge_skips_step",
+            "loop {
+                if failures >= MAX { return; }
+                match listener.accept() {
+                    Ok(s) => handle(s),
+                    Err(_) => { if busy() { continue; } failures += 1; continue; }
+                }
+            }",
+            "violated",
+        ),
+        (
+            "reset_after_fall_through",
+            "loop {
+                if failures >= MAX { return; }
+                match listener.accept() {
+                    Ok(s) => handle(s),
+                    Err(_) => { failures += 1; }
+                }
+                failures = 0;
+            }",
+            "violated",
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (name, body, _) in sources {
+        write(
+            root,
+            &format!("{name}.rs"),
+            &format!("fn serve(listener: L) {{\n    let mut failures = 0u32;\n    {body}\n}}\n"),
+        );
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_proofscan"))
+        .args(["--no-cache", "scan", "-q", "6", "--all", "--json"])
+        .arg(root)
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = report["findings"].as_array().unwrap();
+    let mut mismatches = vec![];
+    for (name, _, verdict) in sources {
+        let site = format!("{name}.rs:3");
+        match findings
+            .iter()
+            .find(|f| f["rule"] == "retry-limit" && f["site"] == site)
+        {
+            None if verdict == "absent" => {}
+            Some(f) if f["verdict"] == verdict => {}
+            Some(f) => mismatches.push(format!("{name}: expected {verdict}, got {f}")),
+            None => mismatches.push(format!("{name}: expected {verdict}, got no finding")),
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
 fn every_injected_defect_turns_into_a_violation() {
     let inject = Path::new(env!("CARGO_MANIFEST_DIR")).join("acceptance/inject");
     let mut failed = vec![];
@@ -1280,6 +1532,40 @@ fn git(root: &Path, args: &[&str]) {
         .unwrap()
         .success();
     assert!(ok, "git {args:?}");
+}
+
+#[test]
+fn accept_judges_a_case_by_the_configuration_at_its_revision() {
+    // The revision has no proofscan.toml; today's working tree has one that accepts the defect.
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    write(root, "pkg/a.py", &snippet("q4_write_before_guard.py"));
+    git(root, &["init", "-q"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "defect"]);
+    write(
+        root,
+        "proofscan.toml",
+        "[[q4.accepted_order]]\nsite = \"pkg/a.py:20\"\nreason = \"accepted later\"\n",
+    );
+    let cases = tempfile::tempdir().unwrap();
+    let toml = format!(
+        "[[case]]\nid = \"d\"\nkind = \"defect\"\nrepo = '{}'\nrev = \"HEAD\"\nscope = [\"pkg\"]\n\
+         expect = [{{ question = 4, rule = \"write-before-guard\", file = \"pkg/a.py\", lines = [20, 20] }}]\n",
+        root.display()
+    );
+    write(cases.path(), "cases.toml", &toml);
+    let out = Command::new(env!("CARGO_BIN_EXE_proofscan"))
+        .args(["--no-cache", "accept"])
+        .arg(cases.path().join("cases.toml"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.contains("1 of 1 cases pass"),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn diff_violations(root: &Path, base: &str) -> Vec<(String, String)> {
@@ -1390,6 +1676,86 @@ fn a_canned_fake_is_no_second_source() {
         &leaks_fake("(code, &self.canned).1"),
     );
     assert_eq!(double_verdicts(root), ["violated"]);
+}
+
+/// A `run` that decides by the command it is given; `head` is its signature line.
+fn runner_rules(head: &str) -> String {
+    format!(
+        "{head} {{\n        match cmd {{\n            \"status\" => Ok(\"clean\".to_string()),\n            \"deploy\" => Ok(\"deployed\".to_string()),\n            \"rollback\" => Ok(\"rolled back\".to_string()),\n            _ => Err(\"unknown command\".to_string()),\n        }}\n    }}\n"
+    )
+}
+
+#[test]
+fn a_double_pairs_only_with_what_its_crate_reaches() {
+    // The shape of a monorepo of separate tools: a test double `Fake.run` in one crate, and a
+    // `run` deciding on the same words in its own crate, in a path dependency, in a workspace
+    // dependency, and in a crate it has no dependency on.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"tools/*\"]\n\n[workspace.dependencies]\nshared = { path = \"tools/shared\" }\n",
+    );
+    write(
+        root,
+        "tools/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib = { path = \"../lib\" }\n\n[dev-dependencies]\nshared = { workspace = true }\n",
+    );
+    write(
+        root,
+        "tools/app/src/lib.rs",
+        &format!(
+            "pub trait Runner {{\n    fn run(&mut self, cmd: &str) -> Result<String, String>;\n}}\n\npub struct System;\n\nimpl Runner for System {{\n{}}}\n",
+            runner_rules("    fn run(&mut self, cmd: &str) -> Result<String, String>")
+        ),
+    );
+    write(
+        root,
+        "tools/app/tests/flow.rs",
+        &format!(
+            "use app::Runner;\n\nstruct Fake {{\n    calls: Vec<String>,\n}}\n\nimpl Runner for Fake {{\n{}}}\n",
+            runner_rules("    fn run(&mut self, cmd: &str) -> Result<String, String>")
+        ),
+    );
+    for (krate, name) in [("lib", "lib"), ("shared", "shared"), ("other", "other")] {
+        write(
+            root,
+            &format!("tools/{krate}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        );
+        write(
+            root,
+            &format!("tools/{krate}/src/lib.rs"),
+            &runner_rules("pub fn run(cmd: &str) -> Result<String, String>"),
+        );
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_proofscan"))
+        .args(["--no-cache", "scan", "--json", "--all", "-q", "1"])
+        .arg(root)
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut paired: Vec<String> = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["rule"] == "double-reimplements" && f["verdict"] == "violated")
+        .map(|f| {
+            let w = f["witness"][1].as_str().unwrap();
+            w.split(':').next().unwrap().to_string()
+        })
+        .collect();
+    paired.sort();
+    // Its own crate, a path dependency and a workspace dependency; never the unrelated crate.
+    assert_eq!(
+        paired,
+        [
+            "tools/app/src/lib.rs",
+            "tools/lib/src/lib.rs",
+            "tools/shared/src/lib.rs"
+        ]
+    );
 }
 
 /// Verdicts of `rule` in one file written into an otherwise empty tree.
@@ -2319,39 +2685,203 @@ fn each_operand_of_a_changed_condition_is_a_mutant() {
 }
 
 #[test]
-fn the_gate_scans_only_an_opted_in_change() {
+fn gate_requires_a_repository_config() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    assert_scan_error(dir.path(), &["gate"], "proofscan.toml");
+}
+
+fn run_scan(root: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_proofscan"))
+        .arg("--no-cache")
+        .args(args)
+        .arg(root)
+        .output()
+        .unwrap()
+}
+
+fn assert_scan_error(root: &Path, args: &[&str], reason: &str) {
+    let out = run_scan(root, args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{args:?}: {err}\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(err.contains(reason), "{args:?}: {err}");
+}
+
+fn scan_fixture(root: &Path, code: &str, config: &str) {
     git(root, &["init", "-q"]);
-    write(root, "pkg/__init__.py", "");
-    git(root, &["add", "-A"]);
-    git(root, &["commit", "-qm", "base"]);
-    write(root, "pkg/a.py", &snippet("q6_fixed_day.py"));
+    git(root, &["commit", "--allow-empty", "-qm", "base"]);
+    write(root, "proofscan.toml", config);
+    write(root, "pkg/a.py", code);
     git(root, &["add", "-A"]);
     git(root, &["commit", "-qm", "change"]);
-    let gate = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_proofscan"))
-            .args(["--no-cache", "gate"])
-            .arg(root)
-            .args(args)
-            .output()
-            .unwrap();
-        (
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-        )
-    };
-    // Not opted in: it passes and says so, even with a violation in the change.
-    let (code, text) = gate(&["--base", "HEAD^"]);
-    assert_eq!(code, Some(0));
-    assert!(text.contains("not opted in"), "{text}");
-    // Opted in: the change's violation fails it.
-    write(root, "proofscan.toml", "");
-    let (code, text) = gate(&["--base", "HEAD^"]);
-    assert_eq!(code, Some(1), "{text}");
-    // No upstream and no base: an error, not a pass.
-    let (code, _) = gate(&[]);
-    assert_eq!(code, Some(3));
+}
+
+#[test]
+fn scans_fail_when_config_paths_match_no_source_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    scan_fixture(root, CLEAN, "[scan]\ninclude = ['missing/**']\n");
+    assert_scan_error(
+        root,
+        &["gate", "--base", "HEAD^"],
+        "no matching source files",
+    );
+}
+
+#[test]
+fn scans_fail_when_no_questions_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    scan_fixture(root, "def value():\n    return 1\n", "");
+    assert_scan_error(root, &["gate", "--base", "HEAD^"], "no questions checked");
+}
+
+#[test]
+fn scans_fail_when_no_source_files_match_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "pkg/a.py", CLEAN);
+    assert_scan_error(
+        root,
+        &["scan", "--scope", "missing"],
+        "no matching source files",
+    );
+}
+
+#[test]
+fn scans_fail_when_the_selected_question_has_no_sites() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "pkg/a.py", CLEAN);
+    assert_scan_error(root, &["scan", "--question", "2"], "no questions checked");
+}
+
+#[test]
+fn gate_passes_with_proven_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    scan_fixture(
+        root,
+        "for attempt in range(3):\n    try:\n        work()\n    except OSError:\n        continue\n",
+        "",
+    );
+    let out = run_scan(root, &["gate", "--strict", "--json", "--base", "HEAD^"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["files"], 1);
+    let findings = report["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["rule"] == "retry-limit"));
+    assert!(findings.iter().all(|f| f["verdict"] == "proven"));
+
+    // The diff hides findings already in the base, but the scan still checked them.
+    let out = run_scan(root, &["gate", "--strict", "--json", "--base", "HEAD"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["findings"], serde_json::json!([]));
+}
+
+#[test]
+fn revision_scan_reports_only_examined_paths_under_the_explicit_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let strict = dir.path().join("base-config.toml");
+    write(
+        root,
+        "base-config.toml",
+        "[scan]\nexclude = ['pkg/excluded.py']\n",
+    );
+    let retry = "for attempt in range(3):\n    try:\n        work()\n    except OSError:\n        continue\n";
+    scan_fixture(root, retry, "");
+    write(root, "pkg/excluded.py", retry);
+    write(root, "pkg/note.md", "not a scanner input\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "excluded code and notes"]);
+    let out = run_scan(
+        root,
+        &[
+            "scan",
+            "--rev",
+            "HEAD",
+            "--diff",
+            "HEAD^",
+            "--config",
+            strict.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["scanned_paths"], serde_json::json!(["pkg/a.py"]));
+    assert_eq!(report["findings"], serde_json::json!([]));
+
+    write(
+        root,
+        "base-config.toml",
+        "[scan]\ninclude = ['missing/**']\n",
+    );
+    let out = run_scan(
+        root,
+        &[
+            "scan",
+            "--rev",
+            "HEAD",
+            "--diff",
+            "HEAD^",
+            "--config",
+            strict.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no matching source files"));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["scanned_paths"], serde_json::json!([]));
+}
+
+#[test]
+fn gate_and_scan_keep_the_unknown_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    scan_fixture(
+        root,
+        "attempt = 0\nwhile True:\n    if attempt >= 3:\n        break\n    attempt += 1\n    try:\n        work()\n    except OSError:\n        attempt = 0\n",
+        "[report]\nunknown_fails = false\n",
+    );
+    let out = run_scan(root, &["gate", "--strict", "--base", "HEAD^"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("unknown retry-limit"));
+    let out = run_scan(root, &["gate", "--base", "HEAD^"]);
+    assert!(out.status.success());
+    let out = run_scan(root, &["scan"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("unknown retry-limit"));
+}
+
+#[test]
+fn the_gate_reports_violations_and_requires_a_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    scan_fixture(root, &snippet("q6_fixed_day.py"), "");
+    let out = run_scan(root, &["gate", "--base", "HEAD^"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("fixed-day-span"));
+    assert_scan_error(root, &["gate"], "no upstream branch");
 }
 
 /// A kill made only by a property test that draws new examples each run is not counted: the
