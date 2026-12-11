@@ -395,6 +395,72 @@ pub fn build(f: &Facts) -> Graph {
         None
     };
 
+    // Names whose value is known to come from code outside the repository, so `x.m()` reaches no
+    // in-repo method of that name: a name every assignment of which is a call outside the repository
+    // (`pattern = re.compile(..)`, in its function or at module level), and the loop variable over a
+    // module-level collection whose every element is such a call (`for name, pattern in
+    // PATTERNS.items()` with `PATTERNS = {"a": re.compile(..), ..}`).
+    let external_call = |c: &Call| {
+        let n = c.full.rsplit('.').next().unwrap_or(&c.full);
+        !by_name.contains_key(n) && !classes.contains_key(n)
+    };
+    // (scope, name) to whether every assignment so far is an external value, a scope being the
+    // function or, at module level, the module.
+    let mut direct: HashMap<(Id, &str), bool> = HashMap::new();
+    let mut collection: HashMap<(Id, &str), bool> = HashMap::new();
+    for a in &f.assigns {
+        if a.target.contains('.') {
+            continue;
+        }
+        let scope = f.sites[a.site as usize].func;
+        let text = a.value.text.trim();
+        let calls: Vec<&Call> = a
+            .value
+            .calls
+            .iter()
+            .filter_map(|s| call_at.get(s).copied())
+            .collect();
+        let top_external = calls.first().is_some_and(|c| {
+            text.starts_with(&format!("{}(", c.full)) && text.ends_with(')') && external_call(c)
+        });
+        let all_external = !calls.is_empty()
+            && calls.iter().all(|c| external_call(c))
+            && text.starts_with(['{', '[', '(']);
+        let d = direct.entry((scope, a.target.as_str())).or_insert(true);
+        *d &= top_external;
+        let k = collection.entry((scope, a.target.as_str())).or_insert(true);
+        *k &= all_external;
+    }
+    let mut external_names: std::collections::HashSet<(Id, String)> =
+        std::collections::HashSet::new();
+    for ((scope, name), ok) in &direct {
+        if *ok && f.funcs[*scope as usize].kind != ScopeKind::Class {
+            external_names.insert((*scope, name.to_string()));
+        }
+    }
+    for l in f.loops.iter().filter(|l| !l.target.is_empty()) {
+        let site = &f.sites[l.site as usize];
+        if f.files[site.file as usize].lang != Lang::Python {
+            continue;
+        }
+        let base = l
+            .iter
+            .trim_end_matches(".items()")
+            .trim_end_matches(".values()");
+        let module = module_of_func(f, site.func);
+        if collection.get(&(module, base)).copied().unwrap_or(false)
+            && !direct.contains_key(&(site.func, l.target.as_str()))
+        {
+            external_names.insert((site.func, l.target.clone()));
+        }
+    }
+    let is_external_recv = |caller: Id, recv: &str| -> bool {
+        !recv.contains(['.', ':'])
+            && (external_names.contains(&(caller, recv.to_string()))
+                || (!direct.contains_key(&(caller, recv))
+                    && external_names.contains(&(module_of_func(f, caller), recv.to_string()))))
+    };
+
     let mut g = Graph {
         edges: vec![],
         targets: HashMap::new(),
@@ -539,6 +605,9 @@ pub fn build(f: &Facts) -> Graph {
                     done = true;
                 }
             }
+            if !done && lang == Lang::Python && is_external_recv(caller, recv) {
+                done = true; // the receiver is a value from outside the repository
+            }
             if !done {
                 let here = &f.files[file as usize];
                 let cands: Vec<Id> = by_name
@@ -649,5 +718,98 @@ mod tests {
         assert_eq!(implied_package("tools/x/src/a/b.rs"), "tools/x");
         assert_eq!(implied_package("src/main.rs"), "");
         assert_eq!(implied_package("tools/x/tests.rs"), "tools/x");
+    }
+}
+
+#[cfg(test)]
+mod receiver_types {
+    use super::*;
+    use crate::lang::extract;
+
+    const SRC: &str = r#"import re
+
+PATTERNS = {
+    "a": re.compile(r"x"),
+    "b": re.compile(r"y"),
+}
+MIXED = {"a": re.compile(r"x"), "b": Local()}
+ONE = re.compile(r"z")
+
+
+class Local:
+    def search(self, text):
+        return text
+
+
+def over_items(text):
+    for name, pattern in PATTERNS.items():
+        if pattern.search(text):
+            return name
+
+
+def over_values(text):
+    for pattern in PATTERNS.values():
+        pattern.search(text)
+
+
+def over_mixed(text):
+    for name, thing in MIXED.items():
+        thing.search(text)
+
+
+def local_compile(text):
+    rx = re.compile(r"q")
+    return rx.search(text)
+
+
+def reassigned(text, other):
+    rx = re.compile(r"q")
+    rx = other
+    return rx.search(text)
+
+
+def module_global(text):
+    return ONE.search(text)
+
+
+def untyped(obj, text):
+    return obj.search(text)
+"#;
+
+    /// The in-repo targets of the `search` call made in function `func`.
+    fn targets(func: &str) -> Vec<(Id, bool)> {
+        let f = extract("pkg/m.py", SRC, Lang::Python);
+        let g = build(&f);
+        let call = f
+            .calls
+            .iter()
+            .find(|c| {
+                c.name == "search" && f.funcs[f.sites[c.site as usize].func as usize].name == func
+            })
+            .unwrap_or_else(|| panic!("no search call in {func}"));
+        g.targets[&call.site].clone()
+    }
+
+    #[test]
+    fn a_loop_variable_over_a_collection_of_outside_calls_reaches_nothing_in_the_repository() {
+        assert!(targets("over_items").is_empty());
+        assert!(targets("over_values").is_empty());
+    }
+
+    #[test]
+    fn a_name_bound_to_an_outside_call_reaches_nothing_in_the_repository() {
+        assert!(targets("local_compile").is_empty());
+        assert!(targets("module_global").is_empty());
+    }
+
+    #[test]
+    fn a_collection_holding_an_in_repo_value_still_dispatches_by_name() {
+        assert!(!targets("over_mixed").is_empty());
+    }
+
+    #[test]
+    fn a_name_assigned_anything_else_still_dispatches_by_name() {
+        assert!(!targets("reassigned").is_empty());
+        assert!(!targets("untyped").is_empty());
     }
 }

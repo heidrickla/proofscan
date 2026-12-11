@@ -165,10 +165,15 @@ impl<'a> Py<'a> {
                 if let Some(r) = s.child_by_field_name("right") {
                     let site = self.site(scope, s, ctx);
                     let iter = squash(self.t(r));
+                    let target = s
+                        .child_by_field_name("left")
+                        .map(|l| loop_value_name(self.t(l), &iter))
+                        .unwrap_or_default();
                     self.f.loops.push(LoopIter {
                         site,
                         id: self.loops,
                         iter,
+                        target,
                     });
                 }
                 self.body(s.child_by_field_name("body"), scope, &c);
@@ -1381,6 +1386,24 @@ pub fn walk<'t>(n: Node<'t>, f: &mut impl FnMut(Node<'t>)) {
 }
 
 /// `self.x.y` -> `self.x`; `a.b` -> `a`; other text unchanged.
+/// The name a `for` loop binds to each element's value: the last name of `k, v` over `.items()`,
+/// the only name over `.values()` or over a bare name; empty otherwise.
+fn loop_value_name(left: &str, iter: &str) -> String {
+    let names: Vec<&str> = left
+        .trim_matches(|c| c == '(' || c == ')')
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .collect();
+    let plain = |n: &&str| n.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let bare = iter.chars().all(|c| c.is_alphanumeric() || c == '_');
+    match names.as_slice() {
+        [k, v] if iter.ends_with(".items()") && plain(k) && plain(v) => v.to_string(),
+        [v] if (iter.ends_with(".values()") || bare) && plain(v) => v.to_string(),
+        _ => String::new(),
+    }
+}
+
 pub fn var_name(t: &str) -> String {
     let t = t.trim();
     let mut parts = t.split('.');

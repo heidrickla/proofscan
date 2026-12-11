@@ -148,6 +148,10 @@ pub struct LoopIter {
     pub id: u32,
     /// The iterated expression's text.
     pub iter: String,
+    /// The variable bound to each element's value (the last name of `for k, v in d.items()`,
+    /// the only name of `for v in d.values()` or `for v in d`); empty when it is none of those.
+    #[serde(default)]
+    pub target: String,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

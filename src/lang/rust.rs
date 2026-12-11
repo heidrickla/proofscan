@@ -382,6 +382,7 @@ impl<'a> Rs<'a> {
                         site,
                         id: self.loops,
                         iter,
+                        target: String::new(),
                     });
                 }
                 for ch in named_children(n) {
