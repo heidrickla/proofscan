@@ -1,0 +1,4 @@
+# The longest test starts first; started last, it kept the run waiting on one processor.
+[[profile.default.overrides]]
+filter = 'test(every_injected_defect_turns_into_a_violation)'
+priority = 100

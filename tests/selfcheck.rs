@@ -2,7 +2,9 @@
 //! into a small clean tree, and the scan must turn from no violation of that rule into one at the
 //! snippet. A rule that cannot fail this way proves nothing.
 
+use rayon::prelude::*;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -1465,30 +1467,43 @@ fn rust_retry_counter_bounds_each_retry_cycle() {
 
 #[test]
 fn every_injected_defect_turns_into_a_violation() {
-    let inject = Path::new(env!("CARGO_MANIFEST_DIR")).join("acceptance/inject");
-    let mut failed = vec![];
-    for c in CASES {
-        let dir = tempfile::tempdir().unwrap();
-        clean_tree(dir.path());
-        let before = violations(dir.path(), c.question);
-        let snippet = std::fs::read_to_string(inject.join(c.snippet)).unwrap();
-        let path = dir.path().join(c.file);
-        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
-        text.push_str(&snippet);
-        write(dir.path(), c.file, &text);
-        let after = violations(dir.path(), c.question);
-        let new: Vec<_> = after
-            .iter()
-            .filter(|v| !before.contains(v) && v.1 == c.rule && v.0.starts_with(c.file))
-            .collect();
-        if new.is_empty() {
-            failed.push(format!(
-                "{} gave no new Q{} {} in {} (got {:?})",
-                c.snippet, c.question, c.rule, c.file, after
-            ));
-        }
-    }
+    // The clean tree is the same for every case, so each question scans it once.
+    let clean = tempfile::tempdir().unwrap();
+    clean_tree(clean.path());
+    let before: HashMap<u64, _> = CASES
+        .iter()
+        .map(|c| c.question)
+        .collect::<HashSet<_>>()
+        .into_par_iter()
+        .map(|q| (q, violations(clean.path(), q)))
+        .collect();
+    let failed: Vec<_> = CASES
+        .par_iter()
+        .filter_map(|c| missed(c, &before[&c.question]))
+        .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Why the defect `c` adds to the clean tree is not a new violation, if it is not.
+fn missed(c: &Case, before: &[(String, String)]) -> Option<String> {
+    let inject = Path::new(env!("CARGO_MANIFEST_DIR")).join("acceptance/inject");
+    let dir = tempfile::tempdir().unwrap();
+    clean_tree(dir.path());
+    let snippet = std::fs::read_to_string(inject.join(c.snippet)).unwrap();
+    let path = dir.path().join(c.file);
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    text.push_str(&snippet);
+    write(dir.path(), c.file, &text);
+    let after = violations(dir.path(), c.question);
+    let new = after
+        .iter()
+        .any(|v| !before.contains(v) && v.1 == c.rule && v.0.starts_with(c.file));
+    (!new).then(|| {
+        format!(
+            "{} gave no new Q{} {} in {} (got {:?})",
+            c.snippet, c.question, c.rule, c.file, after
+        )
+    })
 }
 
 const REQUERY_CALLER: &str = "def check(w):\n    try:\n        return w.alive()\n    except OSError:\n        w.stop()\n        return False\n";

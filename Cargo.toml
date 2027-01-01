@@ -37,8 +37,8 @@ z3 = { version = "0.23.0", optional = true }
 [dev-dependencies]
 tempfile = "3"
 
-# The fixture suite builds and runs many regular expressions. Optimize the regex
-# dependencies in test builds while keeping the crate's debug assertions and symbols.
+# The fixture suite parses many files and builds and runs many regular expressions. Optimize the
+# dependencies that do it in test builds, keeping the crate's debug assertions and symbols.
 [profile.test.package.regex]
 opt-level = 2
 
@@ -46,6 +46,39 @@ opt-level = 2
 opt-level = 2
 
 [profile.test.package.regex-syntax]
+opt-level = 2
+
+[profile.test.package.aho-corasick]
+opt-level = 2
+
+[profile.test.package.memchr]
+opt-level = 2
+
+[profile.test.package.globset]
+opt-level = 2
+
+[profile.test.package.ignore]
+opt-level = 2
+
+[profile.test.package.serde_json]
+opt-level = 2
+
+[profile.test.package.tree-sitter]
+opt-level = 2
+
+[profile.test.package.tree-sitter-bash]
+opt-level = 2
+
+[profile.test.package.tree-sitter-javascript]
+opt-level = 2
+
+[profile.test.package.tree-sitter-powershell]
+opt-level = 2
+
+[profile.test.package.tree-sitter-python]
+opt-level = 2
+
+[profile.test.package.tree-sitter-rust]
 opt-level = 2
 
 [profile.release]
