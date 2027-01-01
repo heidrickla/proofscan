@@ -23,7 +23,7 @@ What each question proves, what it assumes, which rules are heuristic and what s
 |---|---|
 | Requires | Linux, macOS or Windows; the stable Rust toolchain (edition 2024) to build; libz3 4.13 or later only for the policy comparison (`--features smt`) |
 | Install | `cargo install --path . --locked` |
-| Documentation | [docs/questions.md](docs/questions.md), [docs/acceptance.md](docs/acceptance.md) |
+| Documentation | [docs/questions.md](docs/questions.md), [usage and acceptance workflow](#use) |
 | Contributing | the commands under [Checks](#checks) must pass |
 | License | [LICENSE](LICENSE) |
 
